@@ -35,10 +35,10 @@ ended() { # <name> <True or False>
   kubectl wait pipelinerun "$1" --for="condition=Succeeded=$2" --timeout=240s || { kubectl get pods; kubectl logs -l "tekton.dev/pipelineRun=$1" --all-containers --tail=30; exit 1; }
 }
 
-start passes true arabybot; ended passes True
-start fails false arabybot; ended fails False
-start refused true wrong; ended refused False
-start lenient true wrong "    - name: whatsapp\n      onError: continue"; ended lenient True
+start passes "exit 0" arabybot; ended passes True
+start fails "exit 1" arabybot; ended fails False
+start refused "exit 0" wrong; ended refused False
+start lenient "exit 0" wrong "    - name: whatsapp\n      onError: continue"; ended lenient True
 cat "$got"
 
 python3 - "$got" <<'PY'
