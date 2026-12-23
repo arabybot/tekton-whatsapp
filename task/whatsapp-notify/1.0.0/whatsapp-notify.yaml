@@ -1,0 +1,175 @@
+apiVersion: tekton.dev/v1
+kind: Task
+metadata:
+  name: whatsapp-notify
+  labels:
+    app.kubernetes.io/version: "1.0.0"
+  annotations:
+    tekton.dev/pipelines.minVersion: "0.50.0"
+    tekton.dev/categories: Messaging
+    tekton.dev/tags: "whatsapp, notification, messaging, alerts"
+    tekton.dev/displayName: "WhatsApp notification"
+    tekton.dev/platforms: "linux/amd64,linux/arm64,linux/s390x,linux/ppc64le"
+    artifacthub.io/category: integration-delivery
+    artifacthub.io/license: MIT
+    artifacthub.io/provider: ArabyBot
+    artifacthub.io/links: |
+      - name: Setup guide
+        url: https://arabybot.com/integrations/github-actions?lang=en
+      - name: ArabyBot
+        url: https://arabybot.com/?lang=en
+      - name: support
+        url: https://github.com/arabybot/tekton-whatsapp/issues
+    artifacthub.io/maintainers: |
+      - name: ArabyBot
+        email: support@arabybot.com
+spec:
+  description: >-
+    Tells your team on WhatsApp how a pipeline ended, from your own business number.
+
+    The message goes through ArabyBot and Meta's official WhatsApp Business API. Put the task in the pipeline's finally
+    section, and it runs whether the other tasks passed or failed.
+  params:
+    - name: to
+      type: array
+      description: The phones to write to, with their country codes, such as 201001234567
+    - name: status
+      type: string
+      description: How the pipeline ended. In a finally section pass $(tasks.status) here.
+      default: ""
+    - name: only-failures
+      type: string
+      description: With "true", a pipeline that passed sends nothing
+      default: "false"
+    - name: pipeline
+      type: string
+      description: What the message is about, such as the project's name or $(context.pipeline.name)
+    - name: details
+      type: string
+      description: One line about this run, such as the branch and the commit
+      default: ""
+    - name: link
+      type: string
+      description: The address of the run in your dashboard
+      default: ""
+    - name: template
+      type: string
+      description: >-
+        The name of an approved WhatsApp template with two variables. Without it a text goes out, which WhatsApp delivers
+        only within 24 hours of that person's last message to your number.
+      default: ""
+    - name: language
+      type: string
+      description: The template's language
+      default: en
+    - name: from
+      type: string
+      description: The number to send from, when your account has more than one
+      default: ""
+    - name: secret
+      type: string
+      description: The Secret that holds your ArabyBot send key, under the name "key"
+      default: arabybot
+    - name: api
+      type: string
+      description: The address of the send API
+      default: https://app.arabybot.com/api/v1
+  steps:
+    - name: send
+      image: docker.io/library/python:3.13-alpine
+      args: ["$(params.to[*])"]
+      env:
+        - name: ARABYBOT_KEY
+          valueFrom:
+            secretKeyRef:
+              name: $(params.secret)
+              key: key
+        - {name: STATUS, value: $(params.status)}
+        - {name: ONLY_FAILURES, value: $(params.only-failures)}
+        - {name: PIPELINE, value: $(params.pipeline)}
+        - {name: DETAILS, value: $(params.details)}
+        - {name: LINK, value: $(params.link)}
+        - {name: TEMPLATE, value: $(params.template)}
+        - {name: LANGUAGE_CODE, value: $(params.language)}
+        - {name: FROM_NUMBER, value: $(params.from)}
+        - {name: API, value: $(params.api)}
+        - {name: RUN, value: $(context.taskRun.uid)}
+      securityContext:
+        allowPrivilegeEscalation: false
+        runAsNonRoot: true
+        runAsUser: 65532
+      computeResources:
+        requests: {cpu: 10m, memory: 32Mi}
+      script: |
+        #!/usr/bin/env python3
+        import json, os, re, sys, time, urllib.error, urllib.request
+
+
+        class Stay(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, *_):
+                return None  # the key goes to ArabyBot and nowhere else
+
+
+        def line(value, most):
+            value = " ".join(value.split())
+            return value if len(value) <= most else value[: most - 1].rstrip() + "…"
+
+
+        env = os.environ
+        words = {"Succeeded": "PASSED", "Completed": "PASSED", "Failed": "FAILED", "None": "NOT FINISHED"}
+        status = words.get(env["STATUS"], env["STATUS"].upper())
+        if env["ONLY_FAILURES"] == "true" and status == "PASSED":
+            print("The pipeline passed, so nothing was sent")
+            sys.exit()
+
+        title = line(("[%s] " % status if status else "") + env["PIPELINE"], 120)
+        details = (line(env["DETAILS"], 590 - len(env["LINK"])) + " " + env["LINK"]).strip() or "-"
+        if env["TEMPLATE"]:
+            path, message = "template", {"template": env["TEMPLATE"], "language": env["LANGUAGE_CODE"], "variables": [title, details]}
+        else:
+            path, message = "text", {"text": title + "\n\n" + details}
+        if env["FROM_NUMBER"]:
+            message["from"] = re.sub(r"\D", "", env["FROM_NUMBER"])
+
+
+        def send(phone):
+            body = json.dumps({"to": phone, "reference": "tekton-%s-%s" % (env["RUN"], phone), **message}).encode()
+            head = {"Authorization": "Bearer " + env["ARABYBOT_KEY"].strip(), "Content-Type": "application/json"}
+            try:
+                request = urllib.request.Request(env["API"].rstrip("/") + "/messages/" + path, body, head)
+                with urllib.request.build_opener(Stay).open(request, timeout=20) as answer:
+                    return answer.status, ""
+            except urllib.error.HTTPError as error:
+                try:
+                    return error.code, json.loads(error.read()).get("message_en", "")
+                except ValueError:
+                    return error.code, ""
+            except OSError as error:
+                return 0, "no answer from ArabyBot: %s" % getattr(error, "reason", error)
+
+
+        phones = []
+        for text in sys.argv[1:]:
+            for word in re.split(r"[,\n]+", text):
+                phone = re.sub(r"^00", "", re.sub(r"\D", "", word))
+                if word.strip() and not 8 <= len(phone) <= 15:
+                    sys.exit("A number is not complete: write it with its country code, such as 201001234567")
+                if phone and phone not in phones:
+                    phones.append(phone)
+
+        missed = 0
+        for phone in phones:
+            for wait in (2, 6, 0):  # the reference is the same, so ArabyBot never sends the message twice
+                code, why = send(phone)
+                if not wait or not (code in (0, 429) or code >= 500):
+                    break
+                time.sleep(wait)
+            short = "%s...%s" % (phone[:4], phone[-3:])
+            if code == 200:
+                print("sent to", short)
+            elif code == 202:
+                print("handed over for %s, not confirmed yet" % short)
+            else:
+                missed += 1
+                print("%s was not reached (%s) %s" % (short, code or "-", why))
+        sys.exit(1 if missed or not phones else 0)

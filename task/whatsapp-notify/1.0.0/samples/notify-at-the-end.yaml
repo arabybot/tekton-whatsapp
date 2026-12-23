@@ -1,0 +1,32 @@
+# A pipeline that tells two people on WhatsApp how it ended, whether it passed or failed.
+apiVersion: tekton.dev/v1
+kind: Pipeline
+metadata:
+  name: shop
+spec:
+  params:
+    - name: revision
+      type: string
+      default: main
+  tasks:
+    - name: build
+      taskSpec:
+        steps:
+          - name: build
+            image: docker.io/library/alpine:3
+            script: echo "your build"
+  finally:
+    - name: whatsapp
+      taskRef:
+        name: whatsapp-notify
+      params:
+        - name: to
+          value: ["201001234567", "966501234567"]
+        - name: status
+          value: $(tasks.status)
+        - name: pipeline
+          value: $(context.pipeline.name)
+        - name: details
+          value: "$(params.revision), run $(context.pipelineRun.name)"
+        - name: template
+          value: build_result
